@@ -14,10 +14,19 @@ const META_ACCESS_TOKEN = process.env.META_ACCESS_TOKEN || '';
 const META_PHONE_NUMBER_ID = process.env.META_PHONE_NUMBER_ID || '';
 const META_TEMPLATE_NAME = process.env.META_TEMPLATE_NAME || 'restaurant_offer_promo';
 const DEFAULT_RESTAURANT_NAME = process.env.RESTAURANT_NAME || 'Our Restaurant';
+const RESET_OTP_TTL_MS = 15 * 60 * 1000;
+const RESET_OTP_MAX_ATTEMPTS = 5;
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   const hash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
   return { salt, hash };
+}
+
+function verifySecret(value, salt, storedHash) {
+  const calculated = hashPassword(value, salt).hash;
+  const actual = Buffer.from(storedHash, 'hex');
+  const provided = Buffer.from(calculated, 'hex');
+  return actual.length === provided.length && crypto.timingSafeEqual(actual, provided);
 }
 
 function ownerResponse(owner) {
@@ -148,6 +157,120 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     res.json(ownerResponse(owner));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Forgot password: request a 6-digit reset OTP (valid for 15 minutes)
+app.post('/api/auth/forgot-password', async (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'A valid email is required' });
+    }
+
+    const genericResponse = {
+      success: true,
+      message: 'If an account with this email exists, a 6-digit password reset code has been sent.',
+    };
+
+    const owner = await get('SELECT id, email FROM owners WHERE email = ?', [email]);
+    if (!owner) {
+      return res.json(genericResponse);
+    }
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const { salt, hash } = hashPassword(otp);
+    const expiresAt = Date.now() + RESET_OTP_TTL_MS;
+
+    await run('UPDATE password_resets SET used = 1 WHERE owner_id = ? AND used = 0', [owner.id]);
+    await run(
+      `INSERT INTO password_resets (owner_id, otp_salt, otp_hash, expires_at)
+       VALUES (?, ?, ?, ?)`,
+      [owner.id, salt, hash, expiresAt]
+    );
+
+    // TODO: Integrate an email/SMS provider (e.g. Nodemailer/SMTP) and rate limiting for production.
+    console.log(`[SIMULATED PASSWORD RESET OTP for ${owner.email}]: ${otp} (valid for 15 minutes)`);
+
+    return res.json(genericResponse);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Reset password: verify OTP and set a new password
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const otp = typeof req.body?.otp === 'string' ? req.body.otp.trim() : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (!email || !otp || !newPassword) {
+      return res.status(400).json({ error: 'Email, otp, and newPassword are required' });
+    }
+    if (!/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ error: 'Reset code must be a 6-digit number' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters' });
+    }
+
+    const owner = await get('SELECT id FROM owners WHERE email = ?', [email]);
+    if (!owner) {
+      return res.status(400).json({ error: 'Invalid or expired reset code' });
+    }
+
+    const resetRow = await get(
+      `SELECT * FROM password_resets
+       WHERE owner_id = ? AND used = 0
+       ORDER BY id DESC
+       LIMIT 1`,
+      [owner.id]
+    );
+    if (!resetRow) {
+      return res.status(400).json({ error: 'Invalid or expired reset code' });
+    }
+
+    if (resetRow.expires_at <= Date.now() || resetRow.attempts >= RESET_OTP_MAX_ATTEMPTS) {
+      await run('UPDATE password_resets SET used = 1 WHERE id = ? AND used = 0', [resetRow.id]);
+      return res.status(400).json({ error: 'Invalid or expired reset code' });
+    }
+
+    if (!verifySecret(otp, resetRow.otp_salt, resetRow.otp_hash)) {
+      await run(
+        `UPDATE password_resets
+         SET attempts = attempts + 1,
+             used = CASE WHEN attempts + 1 >= ? THEN 1 ELSE used END
+         WHERE id = ? AND used = 0`,
+        [RESET_OTP_MAX_ATTEMPTS, resetRow.id]
+      );
+      return res.status(400).json({ error: 'Invalid or expired reset code' });
+    }
+
+    const consumed = await run(
+      `UPDATE password_resets
+       SET used = 1
+       WHERE id = ? AND used = 0 AND expires_at > ? AND attempts < ?`,
+      [resetRow.id, Date.now(), RESET_OTP_MAX_ATTEMPTS]
+    );
+    if (consumed.changes !== 1) {
+      return res.status(400).json({ error: 'Invalid or expired reset code' });
+    }
+
+    const { salt, hash } = hashPassword(newPassword);
+    await run('UPDATE owners SET password_salt = ?, password_hash = ? WHERE id = ?', [
+      salt,
+      hash,
+      owner.id,
+    ]);
+    await run('UPDATE password_resets SET used = 1 WHERE owner_id = ? AND used = 0', [owner.id]);
+
+    return res.json({
+      success: true,
+      message: 'Password updated successfully. You can now log in with your new password.',
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
